@@ -16,7 +16,9 @@ strategy('Power Session Pulse [POT] Strategy', 'PSP [POT]', overlay=true,
      initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=10,
      max_boxes_count=2000, max_lines_count=500,
      max_labels_count=500, max_polylines_count=100,
-     calc_bars_count=3000, max_bars_back=2000)
+     calc_bars_count=3000, max_bars_back=2000,
+     process_orders_on_close=true, commission_type=strategy.commission.percent, commission_value=0.02,
+     slippage=2)
 
 
 // ── INPUTS: Asia ─────────────────────────────────────
@@ -491,6 +493,9 @@ pe_style     = input.string('Intraday', 'Trading Style', options=['Scalping','In
 pe_min_score = input.int(75, 'Minimum Score (0-100)', minval=0, maxval=100, group=grp_pe, tooltip='Only confirm a signal when its confidence score is at least this value. Higher = fewer, cleaner signals.')
 pe_cool_in   = input.int(0,  'Signal Cooldown Bars (0 = auto)', minval=0, maxval=300, group=grp_pe, tooltip='Minimum bars between two signals. 0 lets the Trading Style decide.')
 pe_smart     = input.bool(true,  'Smart Signal Filter', group=grp_pe, tooltip='Require momentum to be turning in the signal direction (RSI rotating up for buys / down for sells).')
+pe_use_htf   = input.bool(true,  'Require HTF trend alignment', group=grp_pe, tooltip='Only take buys when the higher-timeframe trend is up and sells when it is down (buy dips / sell rallies with the bigger trend).')
+pe_htf       = input.timeframe('60', 'HTF Trend Timeframe', group=grp_pe, tooltip='Higher timeframe used for the trend filter and Bias read-out.')
+pe_use_regime= input.bool(false, 'Block signals in choppy regime', group=grp_pe, tooltip='Skip signals when ADX shows the market is ranging/choppy.')
 pe_confirm   = input.bool(true,  'Confirm on bar close (no repaint)', group=grp_pe, tooltip='ON = a signal is locked only once the candle closes, so it never repaints intrabar (recommended). OFF = signals can appear live on the forming bar and may move until close.')
 pe_use_sess  = input.bool(false, 'Only signal during active sessions', group=grp_pe, tooltip='Restrict signals to the Asia/London/NY windows defined above.')
 pe_trade     = input.bool(true,  'Use Power Engine for strategy orders', group=grp_pe, tooltip='ON (default) = the backtest is driven by the Power Engine signals. OFF = the original session model drives orders.')
@@ -510,6 +515,8 @@ pe_paint     = input.bool(true,  'Paint Signal / TP candles', group=grp_pev, too
 pe_sig_col   = input.color(#FFD400, 'Signal Candle (Buy/Sell)', group=grp_pev)
 pe_tp_col    = input.color(#A855F7, 'TP Candle', group=grp_pev)
 pe_ribbon    = input.bool(true,  'Show Power Ribbon (glow line)', group=grp_pev, tooltip='Thick glowing trend line: green when bullish, red when bearish, with a 0-100 strength read-out.')
+pe_cloud     = input.bool(true,  'Show EMA trend cloud', group=grp_pev, tooltip='Shaded cloud between the fast and slow EMA, colored by trend direction.')
+pe_wm        = input.bool(true,  'Show watermark', group=grp_pev, tooltip='Subtle chart watermark with symbol, timeframe and trading style.')
 pe_buy_col   = input.color(#00E676, 'Bullish (Buy) Color', group=grp_pev)
 pe_sell_col  = input.color(#FF1744, 'Bearish (Sell) Color', group=grp_pev)
 pe_profit_col= input.color(color.new(#00E676, 82), 'Profit Zone', group=grp_pev)
@@ -524,6 +531,10 @@ int   pe_slow = pe_style == 'Scalping' ? 21  : pe_style == 'Swing' ? 55  : 34
 float pe_extM = pe_style == 'Scalping' ? 1.8 : pe_style == 'Swing' ? 3.0 : 2.4
 int   pe_cool = pe_cool_in > 0 ? pe_cool_in : (pe_style == 'Scalping' ? 5 : pe_style == 'Swing' ? 20 : 10)
 
+// ── Signal-strength → star tier (EliteAlgo style) ────
+pe_stars(float s) =>
+    s >= 90 ? '★★★' : s >= 80 ? '★★' : '★'
+
 // ── Core series (global scope) ───────────────────────
 float pe_atr   = ta.atr(pe_atrL)
 float pe_ema_f = ta.ema(close, pe_fast)
@@ -534,6 +545,15 @@ float pe_upOut = pe_basis + pe_atr * pe_extM
 float pe_loOut = pe_basis - pe_atr * pe_extM
 float pe_vma   = ta.sma(volume, 20)
 bool  pe_vsurge= na(pe_vma) or volume > pe_vma * 1.2
+
+// ── Higher-timeframe trend filter ────────────────────
+float pe_htf_ema = request.security(syminfo.tickerid, pe_htf, ta.ema(close, 50), lookahead=barmerge.lookahead_off)
+int   pe_htf_dir = na(pe_htf_ema) ? 0 : close > pe_htf_ema ? 1 : -1
+
+// ── Market regime (ADX) ──────────────────────────────
+[pe_diP, pe_diM, pe_adx] = ta.dmi(14, 14)
+bool   pe_trending = pe_adx > 20
+string pe_regime   = pe_trending ? 'Trending' : 'Ranging'
 
 // ── Directional bias score (0 = max bear, 100 = max bull) ──
 float pe_slope = pe_atr > 0 ? (pe_basis - pe_basis[pe_piv]) / pe_atr : 0.0
@@ -571,9 +591,12 @@ bool pe_sess_ok = not pe_use_sess or ps_in_a or ps_in_l or ps_in_n
 var int pe_last_bar = -100000
 bool pe_cool_ok = (bar_index - pe_last_bar) >= pe_cool
 
-bool pe_bar_ok = not pe_confirm or barstate.isconfirmed
-bool pe_buy  = pe_on and pe_bar_ok and pe_bull_rev and pe_long_conf  >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
-bool pe_sell = pe_on and pe_bar_ok and pe_bear_rev and pe_short_conf >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
+bool pe_bar_ok    = not pe_confirm or barstate.isconfirmed
+bool pe_regime_ok = not pe_use_regime or pe_trending
+bool pe_htf_long  = not pe_use_htf or pe_htf_dir >= 0
+bool pe_htf_short = not pe_use_htf or pe_htf_dir <= 0
+bool pe_buy  = pe_on and pe_bar_ok and pe_regime_ok and pe_htf_long  and pe_bull_rev and pe_long_conf  >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
+bool pe_sell = pe_on and pe_bar_ok and pe_regime_ok and pe_htf_short and pe_bear_rev and pe_short_conf >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
 if pe_buy and pe_sell
     if pe_long_conf >= pe_short_conf
         pe_sell := false
@@ -672,10 +695,12 @@ if pe_buy or pe_sell
     pe_sllb := label.new(pe_xr, pe_sl,  'SL   ' + str.tostring(pe_sl,  format.mintick) + '  (-' + str.tostring(pe_ds,'#.##') + '%)', style=label.style_label_left, color=color.new(pe_sell_col,10), textcolor=color.white, size=size.small)
 
     if pe_buy
-        label.new(bar_index, low,  'BUY  ' + str.tostring(math.round(pe_long_conf))  + '%', yloc=yloc.belowbar, style=label.style_label_up,   color=color.new(pe_buy_col,0),  textcolor=color.white, size=size.normal)
+        label.new(bar_index, low,  pe_stars(pe_long_conf) + ' BUY  ' + str.tostring(math.round(pe_long_conf))  + '%', yloc=yloc.belowbar, style=label.style_label_up,   color=color.new(pe_buy_col,0),  textcolor=color.white, size=size.normal)
         pe_last_sig := 'BUY @ ' + str.tostring(close, format.mintick)
+        alert('🟢 BUY ' + syminfo.ticker + ' (' + timeframe.period + ')  @ ' + str.tostring(close, format.mintick) + '  | SL ' + str.tostring(pe_sl, format.mintick) + '  | TP1 ' + str.tostring(pe_tp1, format.mintick) + '  TP2 ' + str.tostring(pe_tp2, format.mintick) + '  TP3 ' + str.tostring(pe_tp3, format.mintick) + '  | Score ' + str.tostring(math.round(pe_long_conf)), alert.freq_once_per_bar_close)
     else
-        label.new(bar_index, high, 'SELL  ' + str.tostring(math.round(pe_short_conf)) + '%', yloc=yloc.abovebar, style=label.style_label_down, color=color.new(pe_sell_col,0), textcolor=color.white, size=size.normal)
+        label.new(bar_index, high, pe_stars(pe_short_conf) + ' SELL  ' + str.tostring(math.round(pe_short_conf)) + '%', yloc=yloc.abovebar, style=label.style_label_down, color=color.new(pe_sell_col,0), textcolor=color.white, size=size.normal)
+        alert('🔴 SELL ' + syminfo.ticker + ' (' + timeframe.period + ')  @ ' + str.tostring(close, format.mintick) + '  | SL ' + str.tostring(pe_sl, format.mintick) + '  | TP1 ' + str.tostring(pe_tp1, format.mintick) + '  TP2 ' + str.tostring(pe_tp2, format.mintick) + '  TP3 ' + str.tostring(pe_tp3, format.mintick) + '  | Score ' + str.tostring(math.round(pe_short_conf)), alert.freq_once_per_bar_close)
         pe_last_sig := 'SELL @ ' + str.tostring(close, format.mintick)
 
     pe_bar_col := pe_sig_col
@@ -706,8 +731,13 @@ if pe_dir != 0 and not pe_done and bar_index > pe_sig_bar
 // ── Candle painting (yellow signal / purple TP) ──────
 barcolor(pe_paint and pe_on ? pe_bar_col : na, title='Power Signal/TP Candle')
 
-// ── Power Ribbon (glow trend line) ───────────────────
+// ── EMA trend cloud ──────────────────────────────────
 color pe_rib_col = pe_score >= 50 ? pe_buy_col : pe_sell_col
+pe_pf = plot(pe_cloud and pe_on ? pe_ema_f : na, 'EMA Fast', color=color.new(pe_rib_col, 100), editable=false)
+pe_ps = plot(pe_cloud and pe_on ? pe_ema_s : na, 'EMA Slow', color=color.new(pe_rib_col, 100), editable=false)
+fill(pe_pf, pe_ps, color=pe_cloud and pe_on ? color.new(pe_rib_col, 88) : na, title='EMA Cloud')
+
+// ── Power Ribbon (glow trend line) ───────────────────
 plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Glow 3', color=color.new(pe_rib_col, 90), linewidth=8, editable=false)
 plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Glow 2', color=color.new(pe_rib_col, 78), linewidth=6, editable=false)
 plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Glow 1', color=color.new(pe_rib_col, 58), linewidth=4, editable=false)
@@ -729,19 +759,38 @@ if barstate.islast and pe_on and pe_panel
     string pe_bias  = pe_score >= 60 ? 'Bullish' : pe_score <= 40 ? 'Bearish' : 'Neutral'
     color  pe_biasc = pe_score >= 60 ? pe_buy_col : pe_score <= 40 ? pe_sell_col : color.gray
     string pe_snow  = ps_in_l and ps_in_n ? 'London/NY' : ps_in_a and ps_in_l ? 'Asia/London' : ps_in_n ? 'New York' : ps_in_l ? 'London' : ps_in_a ? 'Asia' : 'Off-session'
-    var table pet = table.new(position.bottom_right, 2, 6, border_width=1, border_color=color.new(color.gray, 70), bgcolor=color.new(#0B1221, 10))
+    string pe_htfs  = pe_htf_dir == 1 ? 'Up' : pe_htf_dir == -1 ? 'Down' : 'Flat'
+    color  pe_htfc  = pe_htf_dir == 1 ? pe_buy_col : pe_htf_dir == -1 ? pe_sell_col : color.gray
+    float  pe_wr    = strategy.closedtrades > 0 ? strategy.wintrades / strategy.closedtrades * 100.0 : na
+    float  pe_pf    = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    color  pe_pnlc  = strategy.netprofit >= 0 ? pe_buy_col : pe_sell_col
+    var table pet = table.new(position.bottom_right, 2, 10, border_width=1, border_color=color.new(color.gray, 70), bgcolor=color.new(#0B1221, 10))
     table.cell(pet, 0, 0, '🚀 POWER ENGINE', bgcolor=color.new(#1E293B,0), text_color=color.white, text_size=size.small)
     table.cell(pet, 1, 0, pe_style,          bgcolor=color.new(#1E293B,0), text_color=color.new(#FBBF24,0), text_size=size.small)
-    table.cell(pet, 0, 1, 'Bias',   text_color=color.gray, text_size=size.small)
-    table.cell(pet, 1, 1, pe_bias,  text_color=pe_biasc,   text_size=size.small)
+    table.cell(pet, 0, 1, 'Bias',     text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 1, pe_bias,    text_color=pe_biasc,   text_size=size.small)
     table.cell(pet, 0, 2, 'Strength', text_color=color.gray, text_size=size.small)
     table.cell(pet, 1, 2, str.tostring(math.round(pe_score >= 50 ? pe_score : 100.0 - pe_score)) + ' / 100', text_color=pe_biasc, text_size=size.small)
-    table.cell(pet, 0, 3, 'Session', text_color=color.gray, text_size=size.small)
-    table.cell(pet, 1, 3, pe_snow,   text_color=color.white, text_size=size.small)
-    table.cell(pet, 0, 4, 'Trade',   text_color=color.gray, text_size=size.small)
-    table.cell(pet, 1, 4, pe_dir == 1 ? (pe_done ? 'Long closed' : 'Long active') : pe_dir == -1 ? (pe_done ? 'Short closed' : 'Short active') : 'Flat', text_color=color.white, text_size=size.small)
-    table.cell(pet, 0, 5, 'Last',    text_color=color.gray, text_size=size.small)
-    table.cell(pet, 1, 5, pe_last_sig, text_color=color.white, text_size=size.small)
+    table.cell(pet, 0, 3, 'HTF (' + pe_htf + ')', text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 3, pe_htfs,   text_color=pe_htfc, text_size=size.small)
+    table.cell(pet, 0, 4, 'Regime',  text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 4, pe_regime + ' · ADX ' + str.tostring(math.round(pe_adx)), text_color=pe_trending ? color.new(#FBBF24,0) : color.gray, text_size=size.small)
+    table.cell(pet, 0, 5, 'Session', text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 5, pe_snow,   text_color=color.white, text_size=size.small)
+    table.cell(pet, 0, 6, 'Trade',   text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 6, pe_dir == 1 ? (pe_done ? 'Long closed' : 'Long active') : pe_dir == -1 ? (pe_done ? 'Short closed' : 'Short active') : 'Flat', text_color=color.white, text_size=size.small)
+    table.cell(pet, 0, 7, 'Win rate', text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 7, na(pe_wr) ? '—' : str.tostring(pe_wr, '#.#') + '%  (' + str.tostring(strategy.closedtrades) + ')', text_color=color.white, text_size=size.small)
+    table.cell(pet, 0, 8, 'Profit factor', text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 8, na(pe_pf) ? '—' : str.tostring(pe_pf, '#.##'), text_color=na(pe_pf) ? color.white : pe_pf >= 1 ? pe_buy_col : pe_sell_col, text_size=size.small)
+    table.cell(pet, 0, 9, 'Net P&L',  text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 9, str.tostring(strategy.netprofit, '#.##') + ' (' + str.tostring(strategy.netprofit / strategy.initial_capital * 100.0, '#.#') + '%)', text_color=pe_pnlc, text_size=size.small)
+
+// ── Watermark ────────────────────────────────────────
+if barstate.islast and pe_wm
+    var table pe_wmt = table.new(position.middle_center, 1, 2, bgcolor=color.new(color.black, 100))
+    table.cell(pe_wmt, 0, 0, 'POWER SESSION PULSE', text_color=color.new(color.gray, 55), text_size=size.huge)
+    table.cell(pe_wmt, 0, 1, syminfo.ticker + '  ·  ' + timeframe.period + '  ·  ' + pe_style + ' mode', text_color=color.new(color.gray, 60), text_size=size.normal)
 
 // ── Engine alerts ────────────────────────────────────
 alertcondition(pe_buy,      'Power BUY',  'Power Engine BUY — Extended zone + ASSR reversal confirmed')
@@ -963,13 +1012,21 @@ if barstate.islast and i_vp_master
 
 
 if in_bt and pe_trade
-    // Power Signal Engine drives the backtest
+    // Power Signal Engine drives the backtest with scaled exits + breakeven
     if pe_buy
         strategy.entry('PE Long', strategy.long)
-        strategy.exit('PE L Exit', 'PE Long', stop=pe_sl, limit=pe_tp3)
     if pe_sell
         strategy.entry('PE Short', strategy.short)
-        strategy.exit('PE S Exit', 'PE Short', stop=pe_sl, limit=pe_tp3)
+    // Move the stop to breakeven once TP1 is reached
+    float pe_run_stop = pe_tp1_hit ? pe_entry : pe_sl
+    if pe_dir == 1 and strategy.position_size > 0
+        strategy.exit('PE L1', 'PE Long', qty_percent=40, limit=pe_tp1, stop=pe_sl)
+        strategy.exit('PE L2', 'PE Long', qty_percent=40, limit=pe_tp2, stop=pe_run_stop)
+        strategy.exit('PE L3', 'PE Long',                  limit=pe_tp3, stop=pe_run_stop)
+    if pe_dir == -1 and strategy.position_size < 0
+        strategy.exit('PE S1', 'PE Short', qty_percent=40, limit=pe_tp1, stop=pe_sl)
+        strategy.exit('PE S2', 'PE Short', qty_percent=40, limit=pe_tp2, stop=pe_run_stop)
+        strategy.exit('PE S3', 'PE Short',                 limit=pe_tp3, stop=pe_run_stop)
 
 if in_bt and not pe_trade
     if a_bs

@@ -464,13 +464,288 @@ alertcondition(n_tp, 'NY TP Hit', 'NY TP target reached')
 bool any_long = a_bs or l_bs or n_bs
 bool any_short = a_brs or l_brs or n_brs
 
+// Legacy session arrows are optional now that the Power Signal Engine
+// (below) is the primary signal layer. Off by default to avoid clutter.
+i_legacy_sig = input.bool(false, 'Show legacy session BUY/SELL arrows', group='⚙️ General', tooltip='Re-enable the original session MSS arrows.')
 
-plotshape(any_long, 'BUY Signal', shape.labelup, location.belowbar, color.new(#34D399, 0), size=size.small, text='BUY', textcolor=color.white)
-plotshape(any_short, 'SELL Signal', shape.labeldown, location.abovebar, color.new(#FB7185, 0), size=size.small, text='SELL', textcolor=color.white)
+plotshape(i_legacy_sig and any_long, 'BUY Signal', shape.labelup, location.belowbar, color.new(#34D399, 0), size=size.small, text='BUY', textcolor=color.white)
+plotshape(i_legacy_sig and any_short, 'SELL Signal', shape.labeldown, location.abovebar, color.new(#FB7185, 0), size=size.small, text='SELL', textcolor=color.white)
 
 
 alertcondition(any_long, 'Master BUY', 'Institutional BUY Signal (MSS + Volume + Trap)')
 alertcondition(any_short, 'Master SELL', 'Institutional SELL Signal (MSS + Volume + Trap)')
+
+
+// ════════════════════════════════════════════════════
+// 🚀 POWER SIGNAL ENGINE
+// Extended-Zone exhaustion + ASSR (Adaptive Smart
+// Support/Resistance) reversal model with confidence
+// scoring, automatic TP/SL projection zones, signal &
+// TP candle painting, and a glowing trend ribbon.
+// ════════════════════════════════════════════════════
+
+// ── INPUTS: Engine core ──────────────────────────────
+grp_pe = '🚀 Power Signal Engine'
+pe_on        = input.bool(true,  'Enable Power Signal Engine', group=grp_pe, tooltip='Master toggle for the whole engine: signals, zones, ribbon, candle painting.')
+pe_style     = input.string('Intraday', 'Trading Style', options=['Scalping','Intraday','Swing'], group=grp_pe, tooltip='Scalping = fast & sensitive · Intraday = balanced · Swing = slow & selective. Drives lookbacks, band width and cooldown.')
+pe_min_score = input.int(75, 'Minimum Score (0-100)', minval=0, maxval=100, group=grp_pe, tooltip='Only confirm a signal when its confidence score is at least this value. Higher = fewer, cleaner signals.')
+pe_cool_in   = input.int(0,  'Signal Cooldown Bars (0 = auto)', minval=0, maxval=300, group=grp_pe, tooltip='Minimum bars between two signals. 0 lets the Trading Style decide.')
+pe_smart     = input.bool(true,  'Smart Signal Filter', group=grp_pe, tooltip='Require momentum to be turning in the signal direction (RSI rotating up for buys / down for sells).')
+pe_use_sess  = input.bool(false, 'Only signal during active sessions', group=grp_pe, tooltip='Restrict signals to the Asia/London/NY windows defined above.')
+pe_trade     = input.bool(false, 'Use Power Engine for strategy orders', group=grp_pe, tooltip='Route the backtest entries/exits through the Power Engine instead of the session model.')
+
+// ── INPUTS: Targets / Risk ───────────────────────────
+grp_pet = '🎯 Engine — Targets / Risk'
+pe_sl_mult   = input.float(1.0, 'Stop Distance (ATR ×)', minval=0.1, step=0.1, group=grp_pet, tooltip='Stop padding beyond the reversal swing, in ATR multiples.')
+pe_rr1       = input.float(1.0, 'R:R — Target 1', minval=0.1, step=0.1, group=grp_pet)
+pe_rr2       = input.float(2.0, 'R:R — Target 2', minval=0.1, step=0.1, group=grp_pet)
+pe_rr3       = input.float(3.0, 'R:R — Target 3', minval=0.1, step=0.1, group=grp_pet)
+pe_box_len   = input.int(40, 'Projection Width (bars)', minval=5, maxval=300, group=grp_pet, tooltip='How far forward the TP/SL zones are drawn.')
+pe_show_box  = input.bool(true, 'Show TP / SL Zones', group=grp_pet, tooltip='Draw the green profit zone and red risk zone automatically on every signal — even with no live trade.')
+
+// ── INPUTS: Visuals ──────────────────────────────────
+grp_pev = '🎨 Engine — Visuals'
+pe_paint     = input.bool(true,  'Paint Signal / TP candles', group=grp_pev, tooltip='Yellow candle = entry signal · Purple candle = take-profit reached.')
+pe_sig_col   = input.color(#FFD400, 'Signal Candle (Buy/Sell)', group=grp_pev)
+pe_tp_col    = input.color(#A855F7, 'TP Candle', group=grp_pev)
+pe_ribbon    = input.bool(true,  'Show Power Ribbon (glow line)', group=grp_pev, tooltip='Thick glowing trend line: green when bullish, red when bearish, with a 0-100 strength read-out.')
+pe_buy_col   = input.color(#00E676, 'Bullish (Buy) Color', group=grp_pev)
+pe_sell_col  = input.color(#FF1744, 'Bearish (Sell) Color', group=grp_pev)
+pe_profit_col= input.color(color.new(#00E676, 82), 'Profit Zone', group=grp_pev)
+pe_risk_col  = input.color(color.new(#FF1744, 82), 'Risk Zone', group=grp_pev)
+pe_panel     = input.bool(true,  'Show Engine Dashboard', group=grp_pev)
+
+// ── Trading-style → parameters ───────────────────────
+int   pe_piv  = pe_style == 'Scalping' ? 2   : pe_style == 'Swing' ? 5   : 3
+int   pe_atrL = pe_style == 'Scalping' ? 7   : pe_style == 'Swing' ? 21  : 14
+int   pe_fast = pe_style == 'Scalping' ? 8   : pe_style == 'Swing' ? 21  : 13
+int   pe_slow = pe_style == 'Scalping' ? 21  : pe_style == 'Swing' ? 55  : 34
+float pe_extM = pe_style == 'Scalping' ? 1.8 : pe_style == 'Swing' ? 3.0 : 2.4
+int   pe_cool = pe_cool_in > 0 ? pe_cool_in : (pe_style == 'Scalping' ? 5 : pe_style == 'Swing' ? 20 : 10)
+
+// ── Core series (global scope) ───────────────────────
+float pe_atr   = ta.atr(pe_atrL)
+float pe_ema_f = ta.ema(close, pe_fast)
+float pe_ema_s = ta.ema(close, pe_slow)
+float pe_basis = ta.ema(close, pe_slow)
+float pe_rsi   = ta.rsi(close, 14)
+float pe_upOut = pe_basis + pe_atr * pe_extM
+float pe_loOut = pe_basis - pe_atr * pe_extM
+float pe_vma   = ta.sma(volume, 20)
+bool  pe_vsurge= na(pe_vma) or volume > pe_vma * 1.2
+
+// ── Directional bias score (0 = max bear, 100 = max bull) ──
+float pe_slope = pe_atr > 0 ? (pe_basis - pe_basis[pe_piv]) / pe_atr : 0.0
+float pe_loc   = pe_atr > 0 ? (close - pe_basis) / pe_atr : 0.0
+float pe_raw   = 0.0
+pe_raw += pe_ema_f > pe_ema_s ? 25.0 : -25.0
+pe_raw += math.max(-25.0, math.min(25.0, pe_slope * 25.0))
+pe_raw += math.max(-20.0, math.min(20.0, (pe_rsi - 50.0) * 0.8))
+pe_raw += math.max(-30.0, math.min(30.0, pe_loc * 15.0))
+float pe_score = math.max(0.0, math.min(100.0, 50.0 + pe_raw))
+
+// ── Extended-zone exhaustion + ASSR reversal triggers ──
+bool pe_ext_lo  = low  <= pe_loOut or low[1]  <= pe_loOut
+bool pe_ext_hi  = high >= pe_upOut or high[1] >= pe_upOut
+bool pe_bull_rev= pe_ext_lo and close > open and close >= high[1]
+bool pe_bear_rev= pe_ext_hi and close < open and close <= low[1]
+
+// ── Reversal confidence scoring (0-100) ──────────────
+float pe_long_conf = 0.0
+pe_long_conf += pe_atr > 0 ? math.min(40.0, math.max(0.0, (pe_loOut - low) / pe_atr * 40.0)) : 0.0
+pe_long_conf += pe_rsi < 35 ? 25.0 : pe_rsi < 45 ? 12.0 : 0.0
+pe_long_conf += pe_vsurge ? 20.0 : 0.0
+pe_long_conf += close > open ? 15.0 : 0.0
+pe_long_conf := math.min(100.0, pe_long_conf)
+
+float pe_short_conf = 0.0
+pe_short_conf += pe_atr > 0 ? math.min(40.0, math.max(0.0, (high - pe_upOut) / pe_atr * 40.0)) : 0.0
+pe_short_conf += pe_rsi > 65 ? 25.0 : pe_rsi > 55 ? 12.0 : 0.0
+pe_short_conf += pe_vsurge ? 20.0 : 0.0
+pe_short_conf += close < open ? 15.0 : 0.0
+pe_short_conf := math.min(100.0, pe_short_conf)
+
+// ── Gating: session, momentum filter, cooldown ───────
+bool pe_sess_ok = not pe_use_sess or ps_in_a or ps_in_l or ps_in_n
+var int pe_last_bar = -100000
+bool pe_cool_ok = (bar_index - pe_last_bar) >= pe_cool
+
+bool pe_buy  = pe_on and pe_bull_rev and pe_long_conf  >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
+bool pe_sell = pe_on and pe_bear_rev and pe_short_conf >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
+if pe_buy and pe_sell
+    if pe_long_conf >= pe_short_conf
+        pe_sell := false
+    else
+        pe_buy := false
+
+// ── Projection state ─────────────────────────────────
+var int   pe_dir     = 0
+var float pe_entry   = na
+var float pe_sl      = na
+var float pe_tp1     = na
+var float pe_tp2     = na
+var float pe_tp3     = na
+var int   pe_sig_bar = na
+var bool  pe_tp1_hit = false
+var bool  pe_done    = false
+var box   pe_zbox    = na
+var box   pe_rbox    = na
+var line  pe_eln     = na
+var line  pe_slln    = na
+var line  pe_t1ln    = na
+var line  pe_t2ln    = na
+var line  pe_t3ln    = na
+var label pe_t1lb    = na
+var label pe_t2lb    = na
+var label pe_t3lb    = na
+var label pe_sllb    = na
+var string pe_last_sig = '—'
+
+color pe_bar_col = na
+bool  pe_tp_evt  = false
+bool  pe_exit_evt= false
+
+// ── On new signal: build the projection ──────────────
+if pe_buy or pe_sell
+    if not na(pe_zbox)
+        box.delete(pe_zbox)
+    if not na(pe_rbox)
+        box.delete(pe_rbox)
+    if not na(pe_eln)
+        line.delete(pe_eln)
+    if not na(pe_slln)
+        line.delete(pe_slln)
+    if not na(pe_t1ln)
+        line.delete(pe_t1ln)
+    if not na(pe_t2ln)
+        line.delete(pe_t2ln)
+    if not na(pe_t3ln)
+        line.delete(pe_t3ln)
+    if not na(pe_t1lb)
+        label.delete(pe_t1lb)
+    if not na(pe_t2lb)
+        label.delete(pe_t2lb)
+    if not na(pe_t3lb)
+        label.delete(pe_t3lb)
+    if not na(pe_sllb)
+        label.delete(pe_sllb)
+
+    pe_dir      := pe_buy ? 1 : -1
+    pe_entry    := close
+    pe_sig_bar  := bar_index
+    pe_tp1_hit  := false
+    pe_done     := false
+    pe_last_bar := bar_index
+    float pe_pad = pe_atr * pe_sl_mult
+    if pe_buy
+        pe_sl  := math.min(low, low[1]) - pe_pad * 0.25
+        float pe_risk = math.max(syminfo.mintick, pe_entry - pe_sl)
+        pe_tp1 := pe_entry + pe_risk * pe_rr1
+        pe_tp2 := pe_entry + pe_risk * pe_rr2
+        pe_tp3 := pe_entry + pe_risk * pe_rr3
+    else
+        pe_sl  := math.max(high, high[1]) + pe_pad * 0.25
+        float pe_risk = math.max(syminfo.mintick, pe_sl - pe_entry)
+        pe_tp1 := pe_entry - pe_risk * pe_rr1
+        pe_tp2 := pe_entry - pe_risk * pe_rr2
+        pe_tp3 := pe_entry - pe_risk * pe_rr3
+
+    int pe_xr = bar_index + pe_box_len
+    if pe_show_box
+        pe_zbox := box.new(bar_index, math.max(pe_entry, pe_tp3), pe_xr, math.min(pe_entry, pe_tp3), border_color=na, bgcolor=pe_profit_col)
+        pe_rbox := box.new(bar_index, math.max(pe_entry, pe_sl),  pe_xr, math.min(pe_entry, pe_sl),  border_color=na, bgcolor=pe_risk_col)
+    pe_eln  := line.new(bar_index, pe_entry, pe_xr, pe_entry, color=color.new(color.gray,0),  style=line.style_dashed, width=1)
+    pe_slln := line.new(bar_index, pe_sl,    pe_xr, pe_sl,    color=color.new(pe_sell_col,0), style=line.style_dotted, width=1)
+    pe_t1ln := line.new(bar_index, pe_tp1,   pe_xr, pe_tp1,   color=color.new(pe_buy_col,0),  style=line.style_dotted, width=1)
+    pe_t2ln := line.new(bar_index, pe_tp2,   pe_xr, pe_tp2,   color=color.new(pe_buy_col,20), style=line.style_dotted, width=1)
+    pe_t3ln := line.new(bar_index, pe_tp3,   pe_xr, pe_tp3,   color=color.new(pe_buy_col,40), style=line.style_dotted, width=1)
+
+    float pe_d1 = math.abs(pe_tp1 - pe_entry) / pe_entry * 100.0
+    float pe_d2 = math.abs(pe_tp2 - pe_entry) / pe_entry * 100.0
+    float pe_d3 = math.abs(pe_tp3 - pe_entry) / pe_entry * 100.0
+    float pe_ds = math.abs(pe_sl  - pe_entry) / pe_entry * 100.0
+    pe_t1lb := label.new(pe_xr, pe_tp1, 'TP1  ' + str.tostring(pe_tp1, format.mintick) + '  (+' + str.tostring(pe_d1,'#.##') + '%)', style=label.style_label_left, color=color.new(pe_buy_col,10),  textcolor=color.white, size=size.small)
+    pe_t2lb := label.new(pe_xr, pe_tp2, 'TP2  ' + str.tostring(pe_tp2, format.mintick) + '  (+' + str.tostring(pe_d2,'#.##') + '%)', style=label.style_label_left, color=color.new(pe_buy_col,10),  textcolor=color.white, size=size.small)
+    pe_t3lb := label.new(pe_xr, pe_tp3, 'TP3  ' + str.tostring(pe_tp3, format.mintick) + '  (+' + str.tostring(pe_d3,'#.##') + '%)', style=label.style_label_left, color=color.new(pe_buy_col,10),  textcolor=color.white, size=size.small)
+    pe_sllb := label.new(pe_xr, pe_sl,  'SL   ' + str.tostring(pe_sl,  format.mintick) + '  (-' + str.tostring(pe_ds,'#.##') + '%)', style=label.style_label_left, color=color.new(pe_sell_col,10), textcolor=color.white, size=size.small)
+
+    if pe_buy
+        label.new(bar_index, low,  'BUY  ' + str.tostring(math.round(pe_long_conf))  + '%', yloc=yloc.belowbar, style=label.style_label_up,   color=color.new(pe_buy_col,0),  textcolor=color.white, size=size.normal)
+        pe_last_sig := 'BUY @ ' + str.tostring(close, format.mintick)
+    else
+        label.new(bar_index, high, 'SELL  ' + str.tostring(math.round(pe_short_conf)) + '%', yloc=yloc.abovebar, style=label.style_label_down, color=color.new(pe_sell_col,0), textcolor=color.white, size=size.normal)
+        pe_last_sig := 'SELL @ ' + str.tostring(close, format.mintick)
+
+    pe_bar_col := pe_sig_col
+
+// ── Trade management: TP / SL / exit detection ───────
+if pe_dir != 0 and not pe_done and bar_index > pe_sig_bar
+    if pe_dir == 1
+        if not pe_tp1_hit and high >= pe_tp1
+            pe_tp1_hit := true
+            pe_tp_evt  := true
+            pe_bar_col := pe_tp_col
+            label.new(bar_index, high, 'Long TP', yloc=yloc.abovebar, style=label.style_label_down, color=color.new(pe_tp_col,0), textcolor=color.white, size=size.small)
+        if high >= pe_tp3 or low <= pe_sl
+            pe_done    := true
+            pe_exit_evt:= true
+            label.new(bar_index, high, low <= pe_sl ? 'Exit ✖' : 'Exit ✔', yloc=yloc.abovebar, style=label.style_label_down, color=color.new(low <= pe_sl ? pe_sell_col : color.gray, 20), textcolor=color.white, size=size.tiny)
+    else
+        if not pe_tp1_hit and low <= pe_tp1
+            pe_tp1_hit := true
+            pe_tp_evt  := true
+            pe_bar_col := pe_tp_col
+            label.new(bar_index, low, 'Short TP', yloc=yloc.belowbar, style=label.style_label_up, color=color.new(pe_tp_col,0), textcolor=color.white, size=size.small)
+        if low <= pe_tp3 or high >= pe_sl
+            pe_done    := true
+            pe_exit_evt:= true
+            label.new(bar_index, low, high >= pe_sl ? 'Exit ✖' : 'Exit ✔', yloc=yloc.belowbar, style=label.style_label_up, color=color.new(high >= pe_sl ? pe_sell_col : color.gray, 20), textcolor=color.white, size=size.tiny)
+
+// ── Candle painting (yellow signal / purple TP) ──────
+barcolor(pe_paint and pe_on ? pe_bar_col : na, title='Power Signal/TP Candle')
+
+// ── Power Ribbon (glow trend line) ───────────────────
+color pe_rib_col = pe_score >= 50 ? pe_buy_col : pe_sell_col
+plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Glow 3', color=color.new(pe_rib_col, 90), linewidth=8, editable=false)
+plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Glow 2', color=color.new(pe_rib_col, 78), linewidth=6, editable=false)
+plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Glow 1', color=color.new(pe_rib_col, 58), linewidth=4, editable=false)
+plot(pe_ribbon and pe_on ? pe_basis : na, 'Ribbon Core',   color=color.new(pe_rib_col, 0),  linewidth=2, editable=false)
+
+// ── Ribbon strength read-out (▲100 buy / ▼100 sell) ──
+var label pe_strenlb = na
+if pe_ribbon and pe_on
+    if not na(pe_strenlb)
+        label.delete(pe_strenlb)
+    if barstate.islast
+        float pe_disp = pe_score >= 50 ? pe_score : 100.0 - pe_score
+        color pe_dc   = pe_score >= 50 ? pe_buy_col : pe_sell_col
+        string pe_arr = pe_score >= 50 ? '▲ ' : '▼ '
+        pe_strenlb := label.new(bar_index + 3, pe_basis, pe_arr + str.tostring(math.round(pe_disp)), color=color.new(pe_dc,0), textcolor=color.white, style=label.style_label_left, size=size.normal)
+
+// ── Engine dashboard ─────────────────────────────────
+if barstate.islast and pe_on and pe_panel
+    string pe_bias  = pe_score >= 60 ? 'Bullish' : pe_score <= 40 ? 'Bearish' : 'Neutral'
+    color  pe_biasc = pe_score >= 60 ? pe_buy_col : pe_score <= 40 ? pe_sell_col : color.gray
+    string pe_snow  = ps_in_l and ps_in_n ? 'London/NY' : ps_in_a and ps_in_l ? 'Asia/London' : ps_in_n ? 'New York' : ps_in_l ? 'London' : ps_in_a ? 'Asia' : 'Off-session'
+    var table pet = table.new(position.bottom_right, 2, 6, border_width=1, border_color=color.new(color.gray, 70), bgcolor=color.new(#0B1221, 10))
+    table.cell(pet, 0, 0, '🚀 POWER ENGINE', bgcolor=color.new(#1E293B,0), text_color=color.white, text_size=size.small)
+    table.cell(pet, 1, 0, pe_style,          bgcolor=color.new(#1E293B,0), text_color=color.new(#FBBF24,0), text_size=size.small)
+    table.cell(pet, 0, 1, 'Bias',   text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 1, pe_bias,  text_color=pe_biasc,   text_size=size.small)
+    table.cell(pet, 0, 2, 'Strength', text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 2, str.tostring(math.round(pe_score >= 50 ? pe_score : 100.0 - pe_score)) + ' / 100', text_color=pe_biasc, text_size=size.small)
+    table.cell(pet, 0, 3, 'Session', text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 3, pe_snow,   text_color=color.white, text_size=size.small)
+    table.cell(pet, 0, 4, 'Trade',   text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 4, pe_dir == 1 ? (pe_done ? 'Long closed' : 'Long active') : pe_dir == -1 ? (pe_done ? 'Short closed' : 'Short active') : 'Flat', text_color=color.white, text_size=size.small)
+    table.cell(pet, 0, 5, 'Last',    text_color=color.gray, text_size=size.small)
+    table.cell(pet, 1, 5, pe_last_sig, text_color=color.white, text_size=size.small)
+
+// ── Engine alerts ────────────────────────────────────
+alertcondition(pe_buy,      'Power BUY',  'Power Engine BUY — Extended zone + ASSR reversal confirmed')
+alertcondition(pe_sell,     'Power SELL', 'Power Engine SELL — Extended zone + ASSR reversal confirmed')
+alertcondition(pe_tp_evt,   'Power TP',   'Power Engine — Take Profit reached')
+alertcondition(pe_exit_evt, 'Power EXIT', 'Power Engine — Trade closed (final TP or stop)')
 
 
 // ════════════════════════════════════════════════════
@@ -685,7 +960,16 @@ if barstate.islast and i_vp_master
 // ════════════════════════════════════════════════════
 
 
-if in_bt
+if in_bt and pe_trade
+    // Power Signal Engine drives the backtest
+    if pe_buy
+        strategy.entry('PE Long', strategy.long)
+        strategy.exit('PE L Exit', 'PE Long', stop=pe_sl, limit=pe_tp3)
+    if pe_sell
+        strategy.entry('PE Short', strategy.short)
+        strategy.exit('PE S Exit', 'PE Short', stop=pe_sl, limit=pe_tp3)
+
+if in_bt and not pe_trade
     if a_bs
         strategy.entry('Asia Long', strategy.long)
         strategy.exit('Exit A-L', 'Asia Long', stop=a_sl_v, limit=a_tp_v)

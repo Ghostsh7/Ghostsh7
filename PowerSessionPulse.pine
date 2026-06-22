@@ -491,8 +491,9 @@ pe_style     = input.string('Intraday', 'Trading Style', options=['Scalping','In
 pe_min_score = input.int(75, 'Minimum Score (0-100)', minval=0, maxval=100, group=grp_pe, tooltip='Only confirm a signal when its confidence score is at least this value. Higher = fewer, cleaner signals.')
 pe_cool_in   = input.int(0,  'Signal Cooldown Bars (0 = auto)', minval=0, maxval=300, group=grp_pe, tooltip='Minimum bars between two signals. 0 lets the Trading Style decide.')
 pe_smart     = input.bool(true,  'Smart Signal Filter', group=grp_pe, tooltip='Require momentum to be turning in the signal direction (RSI rotating up for buys / down for sells).')
+pe_confirm   = input.bool(true,  'Confirm on bar close (no repaint)', group=grp_pe, tooltip='ON = a signal is locked only once the candle closes, so it never repaints intrabar (recommended). OFF = signals can appear live on the forming bar and may move until close.')
 pe_use_sess  = input.bool(false, 'Only signal during active sessions', group=grp_pe, tooltip='Restrict signals to the Asia/London/NY windows defined above.')
-pe_trade     = input.bool(false, 'Use Power Engine for strategy orders', group=grp_pe, tooltip='Route the backtest entries/exits through the Power Engine instead of the session model.')
+pe_trade     = input.bool(true,  'Use Power Engine for strategy orders', group=grp_pe, tooltip='ON (default) = the backtest is driven by the Power Engine signals. OFF = the original session model drives orders.')
 
 // ── INPUTS: Targets / Risk ───────────────────────────
 grp_pet = '🎯 Engine — Targets / Risk'
@@ -570,8 +571,9 @@ bool pe_sess_ok = not pe_use_sess or ps_in_a or ps_in_l or ps_in_n
 var int pe_last_bar = -100000
 bool pe_cool_ok = (bar_index - pe_last_bar) >= pe_cool
 
-bool pe_buy  = pe_on and pe_bull_rev and pe_long_conf  >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
-bool pe_sell = pe_on and pe_bear_rev and pe_short_conf >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
+bool pe_bar_ok = not pe_confirm or barstate.isconfirmed
+bool pe_buy  = pe_on and pe_bar_ok and pe_bull_rev and pe_long_conf  >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
+bool pe_sell = pe_on and pe_bar_ok and pe_bear_rev and pe_short_conf >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
 if pe_buy and pe_sell
     if pe_long_conf >= pe_short_conf
         pe_sell := false

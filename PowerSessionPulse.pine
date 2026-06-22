@@ -523,6 +523,15 @@ pe_profit_col= input.color(color.new(#00E676, 82), 'Profit Zone', group=grp_pev)
 pe_risk_col  = input.color(color.new(#FF1744, 82), 'Risk Zone', group=grp_pev)
 pe_panel     = input.bool(true,  'Show Engine Dashboard', group=grp_pev)
 
+// ── INPUTS: Accuracy / Confluence ────────────────────
+grp_pacc = '🎯 Accuracy / Confluence'
+pe_hi_acc    = input.bool(false, 'High-Accuracy preset', group=grp_pacc, tooltip='One-click strict mode: lifts the score floor to 85, demands a strong decisive rejection candle and at least 3 confluences. Far fewer but higher-probability signals.')
+pe_conf_req  = input.int(2, 'Min confluences required (0-4)', minval=0, maxval=4, group=grp_pacc, tooltip='Extra confirmations a signal must carry: RSI extreme · volume surge · HTF alignment · momentum divergence. Higher = more accurate, fewer signals.')
+pe_strong_rej= input.bool(true,  'Require strong rejection candle', group=grp_pacc, tooltip='Signal candle must close in the strong half of its range (buys close in the upper half, sells in the lower half) — filters weak indecision bars.')
+pe_body_min  = input.float(0.35, 'Min body / range', minval=0.0, maxval=1.0, step=0.05, group=grp_pacc, tooltip='Minimum candle body as a fraction of its range. Filters out doji / indecision signals.')
+pe_use_div   = input.bool(true,  'Count RSI divergence', group=grp_pacc, tooltip='Reward signals that form against a momentum divergence (a classic high-probability reversal tell).')
+pe_div_must  = input.bool(false, 'Divergence mandatory', group=grp_pacc, tooltip='Only fire when a divergence is present. Highest accuracy, lowest frequency.')
+
 // ── Trading-style → parameters ───────────────────────
 int   pe_piv  = pe_style == 'Scalping' ? 2   : pe_style == 'Swing' ? 5   : 3
 int   pe_atrL = pe_style == 'Scalping' ? 7   : pe_style == 'Swing' ? 21  : 14
@@ -591,12 +600,53 @@ bool pe_sess_ok = not pe_use_sess or ps_in_a or ps_in_l or ps_in_n
 var int pe_last_bar = -100000
 bool pe_cool_ok = (bar_index - pe_last_bar) >= pe_cool
 
+// ── Momentum divergence (persisted for a short window) ──
+float pe_pvl = ta.pivotlow(low, pe_piv, pe_piv)
+float pe_pvh = ta.pivothigh(high, pe_piv, pe_piv)
+var float pe_pvl_p = na
+var float pe_pvl_r = na
+var float pe_pvh_p = na
+var float pe_pvh_r = na
+var int   pe_bdiv_bar = -100000
+var int   pe_sdiv_bar = -100000
+if not na(pe_pvl)
+    if not na(pe_pvl_p) and pe_pvl < pe_pvl_p and pe_rsi[pe_piv] > pe_pvl_r
+        pe_bdiv_bar := bar_index
+    pe_pvl_p := pe_pvl
+    pe_pvl_r := pe_rsi[pe_piv]
+if not na(pe_pvh)
+    if not na(pe_pvh_p) and pe_pvh > pe_pvh_p and pe_rsi[pe_piv] < pe_pvh_r
+        pe_sdiv_bar := bar_index
+    pe_pvh_p := pe_pvh
+    pe_pvh_r := pe_rsi[pe_piv]
+bool pe_bull_div = pe_use_div and (bar_index - pe_bdiv_bar) <= (pe_piv + 4)
+bool pe_bear_div = pe_use_div and (bar_index - pe_sdiv_bar) <= (pe_piv + 4)
+
+// ── Candle quality (rejection wick + body) ───────────
+float pe_rng    = high - low
+float pe_rejUp  = pe_rng > 0 ? (close - low) / pe_rng : 0.5
+float pe_rejDn  = pe_rng > 0 ? (high - close) / pe_rng : 0.5
+float pe_body   = pe_rng > 0 ? math.abs(close - open) / pe_rng : 0.0
+
+// ── Confluence tally (0-4 each side) ─────────────────
+int pe_long_cl  = (pe_rsi < 35 ? 1 : 0) + (pe_vsurge ? 1 : 0) + (pe_htf_dir >= 0 ? 1 : 0) + (pe_bull_div ? 1 : 0)
+int pe_short_cl = (pe_rsi > 65 ? 1 : 0) + (pe_vsurge ? 1 : 0) + (pe_htf_dir <= 0 ? 1 : 0) + (pe_bear_div ? 1 : 0)
+
+// ── Effective accuracy thresholds (High-Accuracy preset) ──
+int   pe_conf_eff  = pe_hi_acc ? math.max(pe_conf_req, 3) : pe_conf_req
+float pe_body_eff  = pe_hi_acc ? math.max(pe_body_min, 0.50) : pe_body_min
+bool  pe_rej_eff   = pe_hi_acc ? true : pe_strong_rej
+int   pe_score_eff = pe_hi_acc ? math.max(pe_min_score, 85) : pe_min_score
+
+bool pe_long_acc  = pe_long_cl  >= pe_conf_eff and (not pe_rej_eff or pe_rejUp >= 0.5) and pe_body >= pe_body_eff and (not pe_div_must or pe_bull_div)
+bool pe_short_acc = pe_short_cl >= pe_conf_eff and (not pe_rej_eff or pe_rejDn >= 0.5) and pe_body >= pe_body_eff and (not pe_div_must or pe_bear_div)
+
 bool pe_bar_ok    = not pe_confirm or barstate.isconfirmed
 bool pe_regime_ok = not pe_use_regime or pe_trending
 bool pe_htf_long  = not pe_use_htf or pe_htf_dir >= 0
 bool pe_htf_short = not pe_use_htf or pe_htf_dir <= 0
-bool pe_buy  = pe_on and pe_bar_ok and pe_regime_ok and pe_htf_long  and pe_bull_rev and pe_long_conf  >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
-bool pe_sell = pe_on and pe_bar_ok and pe_regime_ok and pe_htf_short and pe_bear_rev and pe_short_conf >= pe_min_score and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
+bool pe_buy  = pe_on and pe_bar_ok and pe_regime_ok and pe_htf_long  and pe_bull_rev and pe_long_acc  and pe_long_conf  >= pe_score_eff and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi > pe_rsi[1])
+bool pe_sell = pe_on and pe_bar_ok and pe_regime_ok and pe_htf_short and pe_bear_rev and pe_short_acc and pe_short_conf >= pe_score_eff and pe_cool_ok and pe_sess_ok and (not pe_smart or pe_rsi < pe_rsi[1])
 if pe_buy and pe_sell
     if pe_long_conf >= pe_short_conf
         pe_sell := false
@@ -766,7 +816,7 @@ if barstate.islast and pe_on and pe_panel
     color  pe_pnlc  = strategy.netprofit >= 0 ? pe_buy_col : pe_sell_col
     var table pet = table.new(position.bottom_right, 2, 10, border_width=1, border_color=color.new(color.gray, 70), bgcolor=color.new(#0B1221, 10))
     table.cell(pet, 0, 0, '🚀 POWER ENGINE', bgcolor=color.new(#1E293B,0), text_color=color.white, text_size=size.small)
-    table.cell(pet, 1, 0, pe_style,          bgcolor=color.new(#1E293B,0), text_color=color.new(#FBBF24,0), text_size=size.small)
+    table.cell(pet, 1, 0, pe_style + (pe_hi_acc ? ' · HA' : ''), bgcolor=color.new(#1E293B,0), text_color=color.new(#FBBF24,0), text_size=size.small)
     table.cell(pet, 0, 1, 'Bias',     text_color=color.gray, text_size=size.small)
     table.cell(pet, 1, 1, pe_bias,    text_color=pe_biasc,   text_size=size.small)
     table.cell(pet, 0, 2, 'Strength', text_color=color.gray, text_size=size.small)
